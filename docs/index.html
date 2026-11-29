@@ -650,7 +650,7 @@ function openExport(){
 function logout(){ loggedIn = false; store.del("pling-session"); overlay.replaceChildren(); showAuth("login"); }
 
 // ================= Personen & Inhalte (Beispiele) =================
-const SHADE_VERSION = "29.11. 14:57";
+const SHADE_VERSION = "29.11. 15:06";
 const ME = "me";
 const people = {
   street: {name:"Streetfood Stuttgart", username:"streetfood.stgt", color:"#c2562b", bio:"Die besten Spots der Stadt. Jeden Abend neu.", followers:48200, verified:true},
@@ -1370,7 +1370,7 @@ function renderChats(){
     header("Chats", iconBtn("edit","Neuer Chat",openNewChat)),
     isInstalled() ? null : h("button",{class:"installbar",onclick:openInstall}, logo(40), h("span",{style:"flex:1;text-align:left"}, h("b",{},"ShadeChat als App holen"), h("small",{},"Auf den Home-Bildschirm legen")), ic("home")),
     pushUI(),
-    NET && !store.get("shade-ntfy-done") ? h("div",{class:"installbar",style:"cursor:pointer",onclick:e=>{ if (!e.target.closest(".x")) openNtfy(); }},
+    (NET || window.__p2p) && !store.get("shade-ntfy-done") ? h("div",{class:"installbar",style:"cursor:pointer",onclick:e=>{ if (!e.target.closest(".x")) openNtfy(); }},
       h("span",{style:"width:40px;height:40px;border-radius:12px;display:grid;place-items:center;background:var(--acc);color:var(--acc-ink)"}, ic("bell",20)),
       h("span",{style:"flex:1;text-align:left"}, h("b",{},"Benachrichtigungen einrichten"), h("small",{},"Damit Nachrichten & Anrufe ankommen, wenn ShadeChat zu ist")),
       h("button",{class:"x","aria-label":"Später",style:"padding:6px;color:var(--muted)",onclick:()=>{ store.set("shade-ntfy-done", true); renderChats(); }}, ic("close",16))) : null,
@@ -2372,7 +2372,7 @@ function openSettings(){
       h("h2",{style:"font-size:14px;color:var(--muted)"},"Aussehen"),
       h("div",{style:"display:flex;gap:8px"}, ...[["dark","Dunkel"],["light","Hell"]].map(([k,l])=>h("button",{class:"sbtn",style:theme===k?"background:var(--acc);color:var(--acc-ink)":"",onclick:()=>setTheme(k)}, ic(k==="dark"?"moon":"spark"), l))),
       pushRow(),
-      NET ? h("button",{class:"row",style:"width:100%",onclick:()=>openNtfy()}, h("span",{class:"t"}, h("b",{},"Benachrichtigungen (ntfy)"), h("small",{}, h("span",{},"Nachrichten, Anrufe & Stories, auch wenn ShadeChat zu ist"))), h("span",{class:"pill"},"Einrichten")) : null,
+      (NET || window.__p2p) ? h("button",{class:"row",style:"width:100%",onclick:()=>openNtfy()}, h("span",{class:"t"}, h("b",{},"Benachrichtigungen (ntfy)"), h("small",{}, h("span",{},"Nachrichten, Anrufe & Stories, auch wenn ShadeChat zu ist"))), h("span",{class:"pill"},"Einrichten")) : null,
       h("h2",{style:"font-size:14px;color:var(--muted)"},"Konto & Privatsphäre"),
       h("div",{class:"row"}, h("span",{class:"t"}, h("b",{},"E-Mail"), h("small",{},h("span",{},account.email)))),
       h("div",{class:"row"}, h("span",{class:"t"}, h("b",{},"Wer kann mir Shots schicken?"), h("small",{},h("span",{},"Nur Freunde")))),
@@ -3125,6 +3125,7 @@ const MQ = (() => {
 // ================= Direkt-Chat über ntfy (läuft ohne Google-Server) =================
 const P2P = (() => {
   if (NET || !window.EventSource) return null;
+  window.__p2p = true;
   const NT = "https://ntfy.sh/";
   const rnd = () => Array.from(crypto.getRandomValues(new Uint8Array(10)), b => "abcdefghijkmnpqrstuvwxyz23456789"[b % 32]).join("");
   let st = {}; try { st = JSON.parse(store.get("shade-p2p") || "{}") || {}; } catch { st = {}; }
@@ -3159,7 +3160,7 @@ const P2P = (() => {
   }
   async function postNtfy(code, payload, note){
     const r = note
-      ? await fetch(NT, {method:"POST", body:JSON.stringify({topic:noteT(code), title:"ShadeChat · " + meInfo().name, message:note.slice(0, 200), click:location.origin + location.pathname + "#p=" + b64u(JSON.stringify(payload)), priority:4, tags:["speech_balloon"]})})
+      ? await fetch(NT, {method:"POST", body:JSON.stringify({topic:noteT(code), title:meInfo().name + (payload.t === "msg" ? " hat dir geschrieben" : payload.t === "shot" ? " hat dir einen Shot geschickt" : ""), message:note.slice(0, 200), click:location.origin + location.pathname + "#p=" + b64u(JSON.stringify(payload)), priority:4, tags:["speech_balloon"]})})
       : await fetch(NT, {method:"POST", body:JSON.stringify({topic:dataT(code), message:JSON.stringify(payload)})});
     return r;
   }
@@ -3255,6 +3256,22 @@ const P2P = (() => {
     return Object.values(found).filter(f => f.code !== st.code);
   }
   setTimeout(() => announce(false), 2500); setInterval(() => announce(false), 30 * 60e3);
+  // Benachrichtigungen, wenn ShadeChat zu ist: über die kostenlose App "ntfy" (Thema shade-<mein Code>)
+  openNtfy = function(){
+    const t = noteT(st.code), b = x => h("b",{style:"color:var(--fg)"}, x);
+    const copy = async () => { try { await navigator.clipboard.writeText(t); toast("Kopiert – jetzt in ntfy einfügen"); } catch { prompt("Kopieren:", t); } store.set("shade-ntfy-done", true); renderChats(); };
+    const steps = h("div",{class:"empty",style:"text-align:left;line-height:1.6;padding:4px 2px"},
+      "Dann siehst du auf dem Sperrbildschirm zum Beispiel ", b("„Tahir hat dir geschrieben“"), ", auch wenn ShadeChat zu ist.", h("br"), h("br"),
+      "1. Lade die kostenlose App ", b("ntfy"), ".", h("br"),
+      h("a",{href:"https://apps.apple.com/app/ntfy/id1625396347",target:"_blank",class:"sbtn",style:"margin:8px 0;display:inline-flex"}, ic("link"),"ntfy laden"), h("br"),
+      "2. Tippe hier unten auf ", b("„Kopieren“"), ".", h("br"),
+      "3. Öffne ntfy, tippe oben rechts auf ", b("+"), ", füge es ein und tippe auf ", b("„Subscribe“"), ".", h("br"),
+      "4. Mitteilungen ", b("erlauben"), ". Fertig!");
+    overlay.replaceChildren(h("div",{class:"ov dim",onclick:e=>{ if(e.target===e.currentTarget) closeOverlay(); }},
+      h("div",{class:"sheet"}, h("h2",{},"Benachrichtigungen", iconBtn("close","Schließen",closeOverlay)), steps,
+        h("div",{style:"margin:12px 0;padding:12px 14px;border-radius:14px;background:var(--surface2);font:700 16px ui-monospace,monospace;word-break:break-all;color:var(--fg)"}, t),
+        h("button",{class:"send",style:"width:100%",onclick:copy}, ic("check"),"Kopieren"))));
+  };
   // Offene Anfragen: immer wieder suchen und neu senden, bis der Freund ShadeChat öffnet (ntfy merkt sich nur 12 Std.)
   const sendReq = async u => {
     const msg = JSON.stringify({t:"req", to:u, ...meInfo(), at:Date.now()});
