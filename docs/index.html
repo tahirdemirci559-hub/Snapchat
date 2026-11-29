@@ -650,7 +650,7 @@ function openExport(){
 function logout(){ loggedIn = false; store.del("pling-session"); overlay.replaceChildren(); showAuth("login"); }
 
 // ================= Personen & Inhalte (Beispiele) =================
-const SHADE_VERSION = "27.11. 16:33";
+const SHADE_VERSION = "29.11. 14:57";
 const ME = "me";
 const people = {
   street: {name:"Streetfood Stuttgart", username:"streetfood.stgt", color:"#c2562b", bio:"Die besten Spots der Stadt. Jeden Abend neu.", followers:48200, verified:true},
@@ -3090,6 +3090,38 @@ function renderAll(){ renderChats(); renderStories(); renderCam(); renderSpot();
 
 applyLogo();
 const savedTheme = store.get("pling-theme"); if (savedTheme === "light") document.documentElement.setAttribute("data-theme","light");
+// ================= Zweiter Weg für Freundschaften: öffentliche MQTT-Server (merken sich Nachrichten dauerhaft) =================
+const MQ = (() => {
+  const URLS = ["wss://broker.emqx.io:8084/mqtt", "wss://broker.hivemq.com:8884/mqtt"];
+  const P = "shadechat1/";
+  let clients = [], loading = null; const subs = new Set(), handlers = [];
+  function lib(){
+    if (window.mqtt) return Promise.resolve();
+    return loading || (loading = new Promise((res, rej) => { const sc = document.createElement("script"); sc.src = "mqtt.min.js"; sc.onload = res; sc.onerror = () => { loading = null; rej(new Error("mqtt")); }; document.head.append(sc); }));
+  }
+  async function start(){
+    if (clients.length) return; await lib(); if (clients.length) return;
+    const id = "sc" + Math.random().toString(36).slice(2, 12);
+    clients = URLS.map((u, i) => { const c = mqtt.connect(u, {clientId:id + i, clean:true, reconnectPeriod:8000, connectTimeout:8000, keepalive:50});
+      c.on("connect", () => subs.forEach(t => c.subscribe(t, {qos:1})));
+      c.on("message", (t, buf, pk) => { const m = buf.toString(); if (!m) return; handlers.forEach(h => { try { h(t.slice(P.length), m, pk && pk.retain); } catch {} }); });
+      c.on("error", () => {});
+      return c; });
+  }
+  const ready = () => clients.some(c => c.connected);
+  async function waitReady(ms){ try { await start(); } catch { return false; } const t0 = Date.now(); while (!ready() && Date.now() - t0 < ms) await new Promise(r => setTimeout(r, 150)); return ready(); }
+  function sub(t){ subs.add(P + t); clients.forEach(c => c.connected && c.subscribe(P + t, {qos:1})); }
+  function unsub(t){ subs.delete(P + t); clients.forEach(c => c.connected && c.unsubscribe(P + t)); }
+  function pub(t, m, retain){ let ok = false; clients.forEach(c => { if (c.connected){ c.publish(P + t, m, {qos:1, retain:!!retain}); ok = true; } }); return ok; }
+  // Gemerkte Nachricht einmal abholen (z. B. Benutzername -> Code)
+  async function get(t, ms = 2500){
+    if (!(await waitReady(4000))) return [];
+    const out = []; const h = (tt, m) => { if (tt === t || (t.endsWith("/+") && tt.startsWith(t.slice(0, -1)))) out.push(m); };
+    handlers.push(h); sub(t); await new Promise(r => setTimeout(r, ms));
+    handlers.splice(handlers.indexOf(h), 1); unsub(t); return out;
+  }
+  return {start, waitReady, sub, pub, get, on:h => handlers.push(h), get ready(){ return ready(); }};
+})();
 // ================= Direkt-Chat über ntfy (läuft ohne Google-Server) =================
 const P2P = (() => {
   if (NET || !window.EventSource) return null;
@@ -3118,11 +3150,18 @@ const P2P = (() => {
   const b64u = x => btoa(unescape(encodeURIComponent(x))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
   const unb64u = x => decodeURIComponent(escape(atob(x.replace(/-/g, "+").replace(/_/g, "/"))));
   async function post(code, payload, note){
+    let viaMq = false;
+    if (payload.t === "hi" || payload.t === "ack"){ try { if (await MQ.waitReady(4000)) viaMq = MQ.pub("h/" + code + "/" + st.code, JSON.stringify({...payload, at:Date.now()}), true); } catch {} }
+    let r; try { r = await postNtfy(code, payload, note); } catch (e){ if (viaMq) return; throw e; }
+    if (!r.ok && viaMq) return;
+    if (r.status === 429) { toast("Tageslimit erreicht – morgen geht es wieder."); throw new Error("limit"); }
+    if (!r.ok) throw new Error("send");
+  }
+  async function postNtfy(code, payload, note){
     const r = note
       ? await fetch(NT, {method:"POST", body:JSON.stringify({topic:noteT(code), title:"ShadeChat · " + meInfo().name, message:note.slice(0, 200), click:location.origin + location.pathname + "#p=" + b64u(JSON.stringify(payload)), priority:4, tags:["speech_balloon"]})})
       : await fetch(NT, {method:"POST", body:JSON.stringify({topic:dataT(code), message:JSON.stringify(payload)})});
-    if (r.status === 429) { toast("Tageslimit erreicht – morgen geht es wieder."); throw new Error("limit"); }
-    if (!r.ok) throw new Error("send");
+    return r;
   }
   function keep(code, m){ (st.msgs[code] = st.msgs[code] || []).push(m); if (st.msgs[code].length > 300) st.msgs[code].splice(0, st.msgs[code].length - 300); save(); }
   function addFriend(code, name, username){
@@ -3194,26 +3233,45 @@ const P2P = (() => {
     post(code, {t:"msg", ...meInfo(), text, at:last.at}, text).then(() => { c.opened = false; }).catch(() => toast("Nicht gesendet – prüf dein Internet."));
   };
   // Benutzername-Verzeichnis (über ntfy): jedes Handy meldet "Benutzername -> Code", damit man Freunde per Namen findet
-  const uT = u => "scu-" + u, rT = u => "scr-" + u;
+  const safe = u => u.replace(/\./g, "--"), uT = u => "scu-" + safe(u), rT = u => "scr-" + safe(u);
   function announce(force){
     if (!account || !account.username) return;
     const last = +store.get("shade-announce") || 0, key = account.username + "|" + (account.name || "");
     if (!force && Date.now() - last < 2 * 3600e3 && store.get("shade-announce-key") === key) return;
-    fetch(NT, {method:"POST", body:JSON.stringify({topic:uT(account.username), message:JSON.stringify({code:st.code, name:account.name || "", username:account.username, at:Date.now()})})})
+    const info = JSON.stringify({code:st.code, name:account.name || "", username:account.username, at:Date.now()});
+    MQ.waitReady(8000).then(ok => { if (ok) MQ.pub("u/" + account.username, info, true); }).catch(()=>{});
+    fetch(NT, {method:"POST", body:JSON.stringify({topic:uT(account.username), message:info})})
       .then(r => { if (r.ok){ store.set("shade-announce", Date.now()); store.set("shade-announce-key", key); } }).catch(()=>{});
   }
   async function lookup(u){
-    const ctl = new AbortController(), tm = setTimeout(() => ctl.abort(), 4000);
-    let r; try { r = await fetch(NT + uT(u) + "/json?poll=1&since=12h", {signal:ctl.signal}); } catch { return []; } finally { clearTimeout(tm); }
-    if (!r.ok) return [];
     const found = {};
-    (await r.text()).split("\n").forEach(line => { try { const d = JSON.parse(line); if (d.event !== "message") return; const p = JSON.parse(d.message);
+    const mq = MQ.get("u/" + u).then(list => list.forEach(m => { try { const p = JSON.parse(m); if (p && /^[a-z0-9]{6,20}$/.test(p.code) && p.username === u) found[p.code] = {code:p.code, name:p.name || u, at:p.at || 0}; } catch {} })).catch(()=>{});
+    const ctl = new AbortController(), tm = setTimeout(() => ctl.abort(), 4000);
+    let r = null; try { r = await fetch(NT + uT(u) + "/json?poll=1&since=12h", {signal:ctl.signal}); } catch {} finally { clearTimeout(tm); }
+    const txt = r && r.ok ? await r.text().catch(() => "") : "";
+    await mq;
+    txt.split("\n").forEach(line => { try { const d = JSON.parse(line); if (d.event !== "message") return; const p = JSON.parse(d.message);
       if (p && /^[a-z0-9]{6,20}$/.test(p.code) && p.username === u) found[p.code] = {code:p.code, name:p.name || u, at:p.at || 0}; } catch {} });
     return Object.values(found).filter(f => f.code !== st.code);
   }
   setTimeout(() => announce(false), 2500); setInterval(() => announce(false), 30 * 60e3);
   // Offene Anfragen: immer wieder suchen und neu senden, bis der Freund ShadeChat öffnet (ntfy merkt sich nur 12 Std.)
-  const sendReq = u => fetch(NT, {method:"POST", body:JSON.stringify({topic:rT(u), message:JSON.stringify({t:"req", to:u, ...meInfo(), at:Date.now()})})}).then(r => { if (!r.ok) throw 0; });
+  const sendReq = async u => {
+    const msg = JSON.stringify({t:"req", to:u, ...meInfo(), at:Date.now()});
+    let ok = false; try { if (await MQ.waitReady(4000)) ok = MQ.pub("r/" + u + "/" + st.code, msg, true); } catch {}
+    try { const r = await fetch(NT, {method:"POST", body:JSON.stringify({topic:rT(u), message:msg})}); if (r.ok) ok = true; } catch {}
+    if (!ok) throw 0;
+  };
+  // Eingang über MQTT: Anfragen an meinen Benutzernamen und "hi" an meinen Code
+  MQ.on((t, m) => {
+    const mine = account && account.username && t.startsWith("r/" + account.username + "/"), hi = t.startsWith("h/" + st.code + "/");
+    if (!mine && !hi) return;
+    let p = null; try { p = JSON.parse(m); } catch { return; }
+    onData({id:"mq:" + t + ":" + (p.at || ""), message:m, time:0, topic:"mq"});
+    MQ.pub(t, "", true);
+  });
+  let mqUser = null;
+  setInterval(() => { const u = account && account.username; if (u && u !== mqUser){ MQ.start().catch(()=>{}); MQ.sub("r/" + u + "/+"); MQ.sub("h/" + st.code + "/+"); mqUser = u; } }, 2000);
   async function retryPending(){
     if (!account || !account.username) return;
     for (const [u, info] of Object.entries(st.pend)){
